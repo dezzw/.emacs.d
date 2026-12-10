@@ -23,5 +23,11 @@
              "C-c i r" org-remark-remove
              "C-c i d" org-remark-delete))))
 
+(setup etaf-md
+  (:autoload etaf-md-open etaf-md-preview)
+  (:with-mode markdown-ts-mode
+    (:bind "C-c m o" etaf-md-open
+           "C-c m p" etaf-md-preview)))
+
 (provide 'init-reader)
 ;;; init-reader.el ends here

@@ -19,7 +19,7 @@
   (:require transient)
   (:when-loaded
     (:also-load fpga-manager)
-    (:global-bind "C-c e f" 'fpga-manager-status
+    (:global-bind "C-c e f" 'consult-fpga-manager
                   "C-c e b" 'fpga-manager-menu
                   "C-c e l" 'bstt/lock
                   "C-c e w" 'bstt/webapp-compile

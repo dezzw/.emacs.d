@@ -124,6 +124,13 @@ let
       gptel
     ];
 
+  # ETAF framework and applications.
+  etafPackages =
+    epkgs: with epkgs; [
+      etaf-md
+      etaf-posframe
+    ];
+
   # Misc retained utilities and integrations.
   utilityPackages =
     epkgs: with epkgs; [
@@ -149,5 +156,6 @@ in
     ++ (programmingPackages epkgs)
     ++ (uiPackages epkgs)
     ++ (aiPackages epkgs)
+    ++ (etafPackages epkgs)
     ++ (utilityPackages epkgs);
 }

@@ -6,12 +6,12 @@
 
 * Introduction
 
-*Demacs* is a personal Emacs configuration built with a modular architecture, managed via Nix flakes, and optimized for performance. It features the latest Emacs with IGC (Improved Garbage Collection) support, custom patches for macOS, and a curated selection of packages for programming, writing, and daily workflows.
+*Demacs* is a personal Emacs configuration built with a modular architecture, managed via Nix flakes, and optimized for performance. It tracks Emacs git master, applies custom patches for macOS, and a curated selection of packages for programming, writing, and daily workflows.
 
 ** Key Features
 
 - 🚀 *Nix-managed* - Reproducible builds with Nix flakes
-- ⚡ *IGC Support* - Latest Emacs with Improved Garbage Collection
+- ⚡ *Emacs master* - Tracks the latest Emacs git master
 - 🍎 *macOS Optimized* - Custom patches for rounded frames, system appearance, smooth cursor
 - 📦 *Modular Design* - Clean separation of concerns with =modules/=, =lib/=, and =site-lisp/=
 - 🎨 *Rosé Pine Theme* - Beautiful day/night themes with system appearance sync
@@ -22,14 +22,12 @@
 # Enter development shell
 nix develop
 
-# Run Emacs (default: IGC build)
+# Run Emacs (default: git master; macOS patches are applied automatically on Darwin)
 nix run .#demacs
 
 # Alternative builds
-nix run .#demacs-igc           # IGC without patches
-nix run .#demacs-igc-patched   # IGC with macOS patches
-nix run .#demacs-git           # Git master without patches
-nix run .#demacs-git-patched   # Git master with patches
+nix run .#demacs-git           # Same as the default
+nix run .#demacs-git-pgtk      # Git master with pgtk
 #+end_src
 
 * Directory Structure
@@ -596,12 +594,10 @@ Automatically switches based on macOS system appearance.
 
 | Package                    | Description                    |
 |----------------------------+--------------------------------|
-| =demacs= / =demacs-igc=    | Default IGC build              |
-| =demacs-igc-patched=       | IGC with macOS patches         |
-| =demacs-git=               | Git master build               |
-| =demacs-git-patched=       | Git master with macOS patches  |
+| =demacs= / =demacs-git=    | Default git master build       |
+| =demacs-git-pgtk=          | Git master build with pgtk     |
 
-** Applied Patches (patched variants)
+** Applied Patches (automatically on Darwin)
 
 - =round-undecorated-frame= - Rounded window corners
 - =system-appearance= - OS light/dark mode detection

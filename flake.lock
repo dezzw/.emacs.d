@@ -5,11 +5,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1796861505,
-        "narHash": "sha256-ej/f2IQ1udyk0+6nI2XA8qb2vUalDNiidSjTB4s2V5A=",
+        "lastModified": 1796938552,
+        "narHash": "sha256-RFlQnaq0tM0r3pdG8k9h9/M20VOVnXPJYbe/D86DGSg=",
         "owner": "dezzw",
         "repo": "emacs-overlay",
-        "rev": "0c260f32ec6a8ac29c8a89b8a9862a3d66cb360d",
+        "rev": "13e6808db9860c1746af511c8f308b740074c765",
         "type": "github"
       },
       "original": {

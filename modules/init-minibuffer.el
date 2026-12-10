@@ -49,6 +49,7 @@
           doom-modeline-bar-width 4
           doom-modeline-hud t
           doom-modeline-hud-min-height 1)
+  (:also-load lib-budget)
   (:with-hook after-init-hook
     (:hook doom-modeline-mode))
   (:with-feature telega

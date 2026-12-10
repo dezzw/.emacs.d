@@ -2,20 +2,21 @@
 
 ;; Copyright (C) 2024-2025
 ;; Author: Desmond Wang
-;; Version: 2.2
-;; Package-Requires: ((emacs "29.1"))
+;; Version: 3.0
+;; Package-Requires: ((emacs "29.1") (consult "1.0"))
 ;; Keywords: tools, hardware
 
 ;;; Commentary:
 
-;; Interactive FPGA lock manager.  Usage: M-x fpga-manager-status
+;; Interactive FPGA lock manager using Consult.  Usage: M-x consult-fpga-manager
 ;;
-;; Layout mirrors linuxPC_Lock.py section tables, with an extra MY FPGAs
-;; table on top for hosts locked by you.  Keys: l/u/f lock, g refresh,
-;; t test, ? menu, q quit.
+;; Layout mirrors linuxPC_Lock.py section tables as Consult groups, with an
+;; extra MY FPGAs group on top for hosts locked by you.  Selecting a row
+;; toggles its lock state (unlocks if locked, locks if free; never force unlocks).
 
 ;;; Code:
 
+(require 'consult)
 (require 'project)
 (require 'transient)
 (require 'subr-x)
@@ -40,56 +41,33 @@ If nil, auto-detect from $USER / `user-login-name'."
                  (string :tag "Username"))
   :group 'fpga-manager)
 
-;;; Faces
-
-(defface fpga-manager-section-header
-  '((t :inherit font-lock-keyword-face :weight bold))
-  "Face for section banners in FPGA manager.
-Avoid :height here — scaled text breaks column alignment."
-  :group 'fpga-manager)
-
-(defface fpga-manager-table-header
-  '((t :inherit font-lock-keyword-face :weight bold))
-  "Face for per-table column header rows."
-  :group 'fpga-manager)
-
-(defface fpga-manager-separator
-  '((t :inherit shadow))
-  "Face for separators in FPGA manager."
-  :group 'fpga-manager)
-
-(defface fpga-manager-current-line
-  '((t :inherit hl-line))
-  "Face for the FPGA row under point."
-  :group 'fpga-manager)
-
 ;;; Internal Variables
 
-;; Alist of (ENV . USER) for lock/unlock checks at point.
+;; Alist of (ENV . USER) from the last status fetch.
 (defvar fpga-manager--entries nil
-  "Alist of (ENV . USER) from the last status refresh.")
+  "Alist of (ENV . USER) from the last status fetch.")
 
-(defvar-local fpga-manager--current-row-overlay nil
-  "Overlay highlighting the FPGA row under point.")
+(defvar fpga-manager--annotations (make-hash-table :test #'equal)
+  "Hash table mapping ENV to its Consult annotation string.")
+
+(defvar fpga-manager--selected-env nil
+  "Currently selected FPGA ENV (CLI*) from Consult.")
+
+(defvar fpga-manager--history nil
+  "Minibuffer history for `consult-fpga-manager'.")
+
+(defvar fpga-manager-test-type 'bitstream
+  "Current test type for `fpga-manager-test-menu' (`bitstream' or `playwright').")
+
+(defvar fpga-manager-test-last-args nil
+  "Last transient args used in `fpga-manager-test-menu'.")
+
+(defvar fpga-manager--state nil
+  "Shared plist state for fpga-manager and BSTT transient commands.")
 
 (defconst fpga-manager--section-title-regexp
   "^-\\{10,\\}\\s-*\\(.+?\\)\\s-*-\\{10,\\}$"
   "Regexp matching linuxPC_Lock.py section banners.")
-
-(defun fpga-manager--highlight-current-row ()
-  "Highlight the FPGA data row under point."
-  (when (derived-mode-p 'fpga-manager-mode)
-    (unless fpga-manager--current-row-overlay
-      (setq fpga-manager--current-row-overlay
-            (make-overlay (point-min) (point-min)))
-      (overlay-put fpga-manager--current-row-overlay
-                   'face 'fpga-manager-current-line)
-      (overlay-put fpga-manager--current-row-overlay 'priority 1000))
-    (if (fpga-manager--get-env-at-point)
-        (move-overlay fpga-manager--current-row-overlay
-                      (line-beginning-position)
-                      (line-end-position))
-      (delete-overlay fpga-manager--current-row-overlay))))
 
 ;;; Parsing Functions
 
@@ -151,49 +129,7 @@ section (not merged)."
   (or (cl-position name columns :test #'string-equal-ignore-case)
       default))
 
-(defun fpga-manager--compute-widths (columns rows)
-  "Return display widths for COLUMNS based on header names and ROWS."
-  (let ((widths (mapcar (lambda (col) (max 4 (string-width col))) columns)))
-    (dolist (row rows)
-      (dotimes (i (min (length widths) (length row)))
-        (setcar (nthcdr i widths)
-                (min 40 (max (nth i widths)
-                             (string-width (format "%s" (nth i row))))))))
-    widths))
-
-(defun fpga-manager--pad-row (columns row)
-  "Pad or trim ROW to match COLUMNS length."
-  (let* ((n (length columns))
-         (row (append row nil)))
-    (while (< (length row) n)
-      (setq row (append row '(""))))
-    (cl-subseq row 0 n)))
-
-(defun fpga-manager--format-cells (widths cells)
-  "Format CELLS as a prettytable row using WIDTHS.
-Uses `string-width' so padding matches display width."
-  (concat "| "
-          (mapconcat
-           (lambda (pair)
-             (let* ((width (car pair))
-                    (text (format "%s" (cdr pair)))
-                    (pad (max 0 (- width (string-width text)))))
-               (concat text (make-string pad ?\s))))
-           (cl-mapcar #'cons widths cells)
-           " | ")
-          " |"))
-
-(defun fpga-manager--rule-line (widths)
-  "Return a prettytable rule matching WIDTHS."
-  (concat "+"
-          (mapconcat (lambda (w) (make-string (+ w 2) ?-)) widths "+")
-          "+"))
-
 ;;; Entry Accessors
-
-(defun fpga-manager--get-env-at-point ()
-  "Get the ENV (CLI*) name from the current row."
-  (get-text-property (line-beginning-position) 'fpga-env))
 
 (defun fpga-manager--entry-user (entry)
   "Get the user from ENTRY (ENV . USER)."
@@ -213,10 +149,13 @@ Uses `string-width' so padding matches display width."
 
 (defun fpga-manager--merge-headers (columns headers)
   "Append any new names in HEADERS onto COLUMNS, preserving order."
-  (let ((result (copy-sequence columns)))
-    (dolist (header headers result)
-      (unless (member header result)
-        (setq result (append result (list header)))))))
+  (let ((extra nil))
+    (dolist (header headers)
+      (unless (or (member header columns) (member header extra))
+        (push header extra)))
+    (if extra
+        (append columns (nreverse extra))
+      columns)))
 
 (defun fpga-manager--align-row (headers columns values)
   "Map VALUES under HEADERS onto the global COLUMNS list."
@@ -259,66 +198,126 @@ Drops a section entirely when it has no remaining rows."
           (when filtered
             (push (list title columns filtered) kept)))))))
 
-;;; Display
+;;; Consult Sources
 
-(defun fpga-manager--insert-section (title columns rows)
-  "Insert one linuxPC_Lock.py-style table for TITLE."
-  (let* ((rows (mapcar (lambda (row) (fpga-manager--pad-row columns row)) rows))
-         (widths (fpga-manager--compute-widths columns rows))
-         (banner (format "%s %s %s"
-                         (make-string 35 ?-)
-                         title
-                         (make-string 35 ?-)))
-         (rule (fpga-manager--rule-line widths))
-         (user-idx (fpga-manager--column-index columns "User" 1)))
-    (insert "\n")
-    (insert (propertize banner 'face 'fpga-manager-section-header))
-    (insert "\n")
-    (insert (propertize rule 'face 'fpga-manager-separator))
-    (insert "\n")
-    (insert (propertize (fpga-manager--format-cells widths columns)
-                        'face 'fpga-manager-table-header))
-    (insert "\n")
-    (insert (propertize rule 'face 'fpga-manager-separator))
-    (insert "\n")
-    (dolist (row rows)
-      (let ((start (point))
-            (env (car row))
-            (user (or (nth user-idx row) "")))
-        (insert (fpga-manager--format-cells widths row))
-        (insert "\n")
-        (add-text-properties
-         start (point)
-         (list 'fpga-env env
-               'fpga-user user
-               'fpga-entry (cons env user)
-               'help-echo "RET/l lock, u unlock, f force-unlock"))))
-    (insert (propertize rule 'face 'fpga-manager-separator))
-    (insert "\n")))
+(defun fpga-manager--format-status-tag (entry)
+  "Return a propertized status badge for ENTRY (ENV . USER)."
+  (cond
+   ((fpga-manager--entry-mine-p entry)
+    (propertize "[MINE]  " 'face 'success))
+   ((fpga-manager--entry-locked-p entry)
+    (propertize "[LOCKED]" 'face 'warning))
+   (t
+    (propertize "[FREE]  " 'face 'shadow))))
 
-(defun fpga-manager--render-sections (sections)
-  "Erase buffer and render SECTIONS from `fpga-manager--parse-output'.
-Prepends MY FPGAs and removes those hosts from the original tables."
-  (let* ((inhibit-read-only t)
-         (entries nil)
+(defun fpga-manager--format-annotation (columns row user-idx user-width)
+  "Build a Consult annotation string for ROW under COLUMNS.
+USER-IDX is the index of the User column; USER-WIDTH is the alignment width."
+  (let* ((env (car row))
+         (user (string-trim (or (nth user-idx row) "")))
+         (entry (cons env user))
+         (tag (fpga-manager--format-status-tag entry))
+         (user-str (if (string-empty-p user)
+                       (make-string user-width ?\s)
+                     (concat (propertize user 'face 'font-lock-variable-name-face)
+                             (make-string (max 0 (- user-width (string-width user))) ?\s))))
+         (extras nil))
+    (cl-loop for i from 1 below (length columns)
+             unless (= i user-idx)
+             do (let ((col (nth i columns))
+                      (val (string-trim (or (nth i row) ""))))
+                  (unless (string-empty-p val)
+                    (push (concat (propertize (concat col ":") 'face 'shadow)
+                                  " "
+                                  val)
+                          extras))))
+    (concat "  " tag "  " user-str
+            (when extras
+              (concat "  " (mapconcat #'identity (nreverse extras) "  "))))))
+
+(defun fpga-manager--annotate (cand)
+  "Return Consult annotation for candidate CAND."
+  (or (get-text-property 0 'fpga-annotation cand)
+      (and (hash-table-p fpga-manager--annotations)
+           (gethash cand fpga-manager--annotations))))
+
+(defun fpga-manager--section-candidates (columns rows)
+  "Build Consult candidate strings for COLUMNS and ROWS.
+Each candidate is the host ENV with annotation and entry text properties."
+  (let* ((user-idx (fpga-manager--column-index columns "User" 1))
+         (user-width (max 8
+                          (cl-loop for row in rows
+                                   maximize (string-width
+                                             (string-trim (or (nth user-idx row) "")))))))
+    (mapcar
+     (lambda (row)
+       (let* ((env (car row))
+              (user (string-trim (or (nth user-idx row) "")))
+              (annot (fpga-manager--format-annotation
+                      columns row user-idx user-width)))
+         (puthash env annot fpga-manager--annotations)
+         (propertize env
+                     'fpga-env env
+                     'fpga-user user
+                     'fpga-entry (cons env user)
+                     'fpga-annotation annot)))
+     rows)))
+
+(defun fpga-manager--build-consult-sources (sections)
+  "Build `consult--multi' sources from parsed SECTIONS.
+Prepends MY FPGAs and removes those hosts from the original sections.
+Also updates `fpga-manager--entries' and `fpga-manager--annotations'."
+  (let* ((entries nil)
          (mine-info (fpga-manager--collect-mine-section sections))
          (mine (car mine-info))
          (mine-envs (cdr mine-info))
          (rest (fpga-manager--sections-without-envs sections mine-envs))
-         (display (if mine (cons mine rest) rest)))
-    (erase-buffer)
+         (display (if mine (cons mine rest) rest))
+         (sources nil)
+         (idx 1))
+    (if (hash-table-p fpga-manager--annotations)
+        (clrhash fpga-manager--annotations)
+      (setq fpga-manager--annotations (make-hash-table :test #'equal)))
     (dolist (section display)
       (cl-destructuring-bind (title columns rows) section
-        (fpga-manager--insert-section title columns rows)
-        (let ((user-idx (fpga-manager--column-index columns "User" 1)))
-          (dolist (row rows)
-            (let* ((env (car row))
-                   (user (or (nth user-idx row) "")))
-              (unless (assoc env entries)
-                (push (cons env user) entries)))))))
+        (let* ((candidates (fpga-manager--section-candidates columns rows))
+               (narrow (cond
+                        ((string= title "MY FPGAs") ?m)
+                        ((<= idx 9) (+ ?0 idx)))))
+          (unless (string= title "MY FPGAs")
+            (setq idx (1+ idx)))
+          (dolist (cand candidates)
+            (let ((entry (get-text-property 0 'fpga-entry cand)))
+              (unless (assoc (car entry) entries)
+                (push entry entries))))
+          (push (append
+                 (list :name title
+                       :category 'fpga-env
+                       :annotate #'fpga-manager--annotate
+                       :items candidates)
+                 (when narrow (list :narrow narrow)))
+                sources))))
     (setq fpga-manager--entries (nreverse entries))
-    (goto-char (point-min))
-    (fpga-manager--highlight-current-row)))
+    (nreverse sources)))
+
+(defun fpga-manager--read-env ()
+  "Fetch FPGA status and prompt for an FPGA via `consult--multi'.
+Returns the selected ENV string, or nil if cancelled."
+  (fpga-manager--detect-current-user)
+  (message "Fetching FPGA status...")
+  (let* ((sections (fpga-manager--parse-output
+                    (fpga-manager--run-script-sync nil)))
+         (sources (fpga-manager--build-consult-sources sections)))
+    (unless sources
+      (user-error "No FPGA entries found"))
+    (let* ((match (consult--multi sources
+                                  :prompt "FPGA: "
+                                  :require-match t
+                                  :sort nil
+                                  :history 'fpga-manager--history))
+           (cand (car match)))
+      (when (and cand (cdr match))
+        (or (get-text-property 0 'fpga-env cand) cand)))))
 
 ;;; Script Execution
 
@@ -451,20 +450,9 @@ Uses `call-process' (no shell) so arguments stay safely quoted."
           (message "linuxPC_Lock.py exited with status %s" status))
         (buffer-string)))))
 
-(defun fpga-manager--on-compile-success (buffer-name callback)
-  "Call CALLBACK after BUFFER-NAME finishes compiling successfully."
-  (letrec ((hook-fn
-            (lambda (buffer result)
-              (when (equal (buffer-name buffer) buffer-name)
-                (remove-hook 'compilation-finish-functions hook-fn)
-                (when (string-match-p "\\`finished" result)
-                  (funcall callback))))))
-    (add-hook 'compilation-finish-functions hook-fn)))
-
 ;; Asynchronous compile-based execution gives us clickable errors and output.
-(defun fpga-manager--run-script-compile (args &optional on-success stdin)
+(defun fpga-manager--run-script-compile (args &optional stdin)
   "Run linuxPC_Lock.py with ARGS in compilation mode.
-If ON-SUCCESS is provided, it will be called after successful compilation.
 When STDIN is non-nil, feed it to the script (for interactive prompts).
 ARGS should be a list of separate arguments (they are shell-quoted)."
   (let* ((default-directory (fpga-manager--ensure-fpga-dir))
@@ -475,8 +463,6 @@ ARGS should be a list of separate arguments (they are shell-quoted)."
           (lambda (_mode) "*FPGA Manager Output*")))
     (when stdin
       (setq cmd (fpga-manager--pipe-stdin-to-command stdin cmd)))
-    (when on-success
-      (fpga-manager--on-compile-success "*FPGA Manager Output*" on-success))
     (compile cmd)))
 
 ;;; Interactive Commands - Lock/Unlock
@@ -487,102 +473,94 @@ ARGS should be a list of separate arguments (they are shell-quoted)."
        (string-match-p "\\`CLI[0-9]+\\'" env)
        t))
 
-;; Helper wrapper so commands can share "get env at point" error handling.
-(defun fpga-manager--with-env-at-point (action)
-  "Execute ACTION with ENV at point if available.
+;; Helper wrapper so commands share "get selected env" error handling.
+(defun fpga-manager--with-selected-env (action)
+  "Execute ACTION with the currently selected ENV, prompting if needed.
 ACTION is a function that takes ENV as argument."
-  (if-let* ((env (fpga-manager--get-env-at-point)))
-      (if (fpga-manager--valid-env-p env)
-          (funcall action env)
-        (message "Invalid ENV at point: %S" env))
-    (message "No ENV found at point")))
-
-(defun fpga-manager--refresh-buffer (buffer)
-  "Refresh FPGA status BUFFER when it is still live."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (fpga-manager-refresh))))
+  (let ((env (or fpga-manager--selected-env
+                 (setq fpga-manager--selected-env (fpga-manager--read-env)))))
+    (if env
+        (if (fpga-manager--valid-env-p env)
+            (funcall action env)
+          (message "Invalid ENV: %S" env))
+      (message "No FPGA selected"))))
 
 (defun fpga-manager-lock ()
-  "Lock the FPGA at point."
+  "Lock the selected FPGA."
   (interactive)
-  (fpga-manager--with-env-at-point
+  (fpga-manager--with-selected-env
    (lambda (env)
-     (let ((entry (assoc env fpga-manager--entries))
-           (status-buffer (current-buffer)))
+     (let ((entry (assoc env fpga-manager--entries)))
        ;; Guard against double-locking to avoid noisy errors.
        (if (fpga-manager--entry-locked-p entry)
            (message "%s is already locked" env)
          (message "Locking %s..." env)
          (fpga-manager--run-script-compile
-          (list "-p" env "-l" "1")
-          (lambda () (fpga-manager--refresh-buffer status-buffer))))))))
+          (list "-p" env "-l" "1")))))))
 
 (defun fpga-manager-unlock ()
-  "Unlock the FPGA at point."
+  "Unlock the selected FPGA."
   (interactive)
-  (fpga-manager--with-env-at-point
+  (fpga-manager--with-selected-env
    (lambda (env)
-     (let ((entry (assoc env fpga-manager--entries))
-           (status-buffer (current-buffer)))
+     (let ((entry (assoc env fpga-manager--entries)))
        ;; Guard against unlocking an already-free device.
        (if (not (fpga-manager--entry-locked-p entry))
            (message "%s is not locked" env)
          (message "Unlocking %s..." env)
          (fpga-manager--run-script-compile
-          (list "-p" env "-l" "0")
-          (lambda () (fpga-manager--refresh-buffer status-buffer))))))))
+          (list "-p" env "-l" "0")))))))
 
 (defun fpga-manager-force-unlock ()
-  "Force unlock the FPGA at point."
+  "Force unlock the selected FPGA."
   (interactive)
-  (fpga-manager--with-env-at-point
+  (fpga-manager--with-selected-env
    (lambda (env)
      (let ((entry (assoc env fpga-manager--entries)))
        (if (not (fpga-manager--entry-locked-p entry))
            (message "%s is not locked" env)
          ;; linuxPC_Lock.py also prompts [Y/N]; answer here and pipe it through.
          (when (y-or-n-p (format "Force unlock %s? " env))
-           (let ((status-buffer (current-buffer)))
-             (message "Force unlocking %s..." env)
-             (fpga-manager--run-script-compile
-              (list "-p" env "-l" "2")
-              (lambda () (fpga-manager--refresh-buffer status-buffer))
-              "y"))))))))
+           (message "Force unlocking %s..." env)
+           (fpga-manager--run-script-compile
+            (list "-p" env "-l" "2")
+            "y")))))))
 
-;;; Interactive Commands - View
-
-(defun fpga-manager-refresh ()
-  "Refresh the FPGA lock tables from linuxPC_Lock.py."
-  (interactive)
-  (message "Fetching FPGA status...")
-  (fpga-manager--render-sections
-   (fpga-manager--parse-output (fpga-manager--run-script-sync nil)))
-  (message "Refreshed."))
+;;; Interactive Commands - Settings
 
 (defun fpga-manager-set-user ()
-  "Set the current user for the top MY FPGAs table."
+  "Set the current user for the top MY FPGAs group."
   (interactive)
   (let ((user (read-string "Enter your username (as shown in FPGA table): "
                            fpga-manager-current-user)))
     (setq fpga-manager-current-user (string-trim user))
-    (message "Current user set to: %s" fpga-manager-current-user)
-    (fpga-manager-refresh)))
+    (message "Current user set to: %s" fpga-manager-current-user)))
 
 ;;; Transient Menus
 
 ;; The transient menu provides discoverability and keeps keybindings visible.
 (transient-define-prefix fpga-manager-menu ()
   "Main transient menu for FPGA manager operations."
-  ["FPGA Manager"
+  [:description
+   (lambda ()
+     (if-let* ((env fpga-manager--selected-env))
+         (let* ((entry (assoc env fpga-manager--entries))
+                (user (and entry (fpga-manager--entry-user entry))))
+           (format "FPGA Manager - %s (%s)"
+                   (propertize env 'face 'success)
+                   (if (fpga-manager--entry-locked-p entry)
+                       (format "locked by %s" user)
+                     "free")))
+       (format "FPGA Manager - %s"
+               (propertize "No CLI selected" 'face 'warning))))
    ["Lock Operations"
-    ("l" "Lock FPGA at point" fpga-manager-lock)
-    ("u" "Unlock FPGA at point" fpga-manager-unlock)
+    ("l" "Lock FPGA" fpga-manager-lock)
+    ("u" "Unlock FPGA" fpga-manager-unlock)
     ("f" "Force unlock FPGA" fpga-manager-force-unlock)]
-   ["View & Settings"
-    ("g" "Refresh status" fpga-manager-refresh)
+   ["Select & Settings"
+    ("g" "Pick / refresh FPGA" consult-fpga-manager)
     ("U" "Set current user" fpga-manager-set-user)
-    ("q" "Quit window" quit-window)]
+    ("q" "Quit" transient-quit-one)]
    ["Testing"
     ("t" "Test menu" fpga-manager-test-menu)]])
 
@@ -607,58 +585,24 @@ ACTION is a function that takes ENV as argument."
   "Find webapp/main.py script in current directory tree."
   (fpga-manager--find-script "webapp" "main.py"))
 
+(defun fpga-manager-find-playwright-script ()
+  "Find Playwright toplevel.ts runner in current directory tree."
+  (if-let* ((dir (locate-dominating-file default-directory "toplevel.ts"))
+            (script-path (expand-file-name "toplevel.ts" dir)))
+      script-path
+    (error "Could not find toplevel.ts in directory tree")))
+
 (defun fpga-manager-toggle-test-type ()
-  "Toggle between bitstream and webapp test types."
+  "Toggle between bitstream and playwright test types."
   (interactive)
   (setq fpga-manager-test-type
-        (if (eq fpga-manager-test-type 'bitstream) 'webapp 'bitstream))
+        (if (eq fpga-manager-test-type 'bitstream) 'playwright 'bitstream)
+        fpga-manager-test-last-args nil)
   (message "Test type: %s" fpga-manager-test-type)
   ;; Reopen the transient to reflect updated options.
   (transient-setup 'fpga-manager-test-menu))
 
 ;;; Test Argument Parsing
-
-;; Transient returns an argument list that mixes flags and key/value forms.
-;; We normalize it into an alist for easier command assembly.
-(defun fpga-manager--parse-test-args (args)
-  "Parse ARGS into an alist of (flag . value) pairs.
-Handles both flag-only args like \\='-d\\=' and value args like \\='-r 5\\='."
-  (let ((protocol nil)
-        (test-ids nil)
-        (browser nil)
-        (repeat nil)
-        (debug nil)
-        (headless nil)
-        (keep-locked nil)
-        (remaining '()))
-    (dolist (arg (fpga-manager--ensure-list args))
-      (cond
-       ((string-prefix-p "--protocol=" arg)
-        (setq protocol (substring arg 11)))
-       ((string-prefix-p "--test-ids=" arg)
-        (setq test-ids (substring arg 11)))
-       ((string-prefix-p "--browser=" arg)
-        (setq browser (substring arg 10)))
-       ((string-prefix-p "-r " arg)
-        (setq repeat (substring arg 3)))
-       ((string-prefix-p "-i " arg)
-        (setq test-ids (substring arg 3)))
-       ((string= arg "-d")
-        (setq debug t))
-       ((string= arg "--headless")
-        (setq headless t))
-       ((string= arg "--keep-locked")
-        (setq keep-locked t))
-       (t
-        (push arg remaining))))
-    `((protocol . ,protocol)
-      (test-ids . ,test-ids)
-      (browser . ,browser)
-      (repeat . ,repeat)
-      (debug . ,debug)
-      (headless . ,headless)
-      (keep-locked . ,keep-locked)
-      (remaining . ,(nreverse remaining)))))
 
 (defun fpga-manager--convert-bitstream-args (args)
   "Convert transient ARGS to bitstream format.
@@ -704,23 +648,103 @@ Converts \\='-i\\=' to \\='--local\\=' for bitstream tests."
    (when (alist-get 'headless parsed-args)
      '("env" "-u" "XDG_CURRENT_DESKTOP"))))
 
+;;; Playwright Argument Parsing & Command Building
+
+(defconst fpga-manager--playwright-env-vars
+  '("EDGE_URLS" "MANAGER_URLS" "APP_EMAIL" "APP_PASSWORD"
+    "SEED" "INPUT_TYPE" "ARCHIVE" "BOTTLE"
+    "EDGE_LICENSE" "MANAGER_LICENSE" "DEMO_MODE"
+    "DEMO_POOL_CONFIG" "EDGE_VIA_MANAGER" "RELEASE_PACKAGE")
+  "Environment variable names supported by the Playwright test runner.")
+
+(defun fpga-manager--parse-playwright-args (args)
+  "Parse transient ARGS for Playwright tests into an alist."
+  (let ((env-alist nil)
+        (selector nil)
+        (project nil)
+        (repeat nil)
+        (bypass nil)
+        (remaining nil))
+    (dolist (arg (fpga-manager--ensure-list args))
+      (cond
+       ((string-prefix-p "-i " arg)
+        (setq selector (string-trim (substring arg 3))))
+       ((string-prefix-p "-r " arg)
+        (setq repeat (string-trim (substring arg 3))))
+       ((string-prefix-p "--project=" arg)
+        (setq project (string-trim (substring arg 10))))
+       ((string= arg "--bypass-runner")
+        (setq bypass t))
+       ((and (string-match "\\`\\([A-Z0-9_]+\\)=\\(.*\\)\\'" arg)
+             (member (match-string 1 arg) fpga-manager--playwright-env-vars))
+        (let ((var (match-string 1 arg))
+              (val (match-string 2 arg)))
+          (unless (string-empty-p val)
+            (push (cons var val) env-alist))))
+       (t
+        (push arg remaining))))
+    `((env . ,(nreverse env-alist))
+      (selector . ,selector)
+      (project . ,project)
+      (repeat . ,repeat)
+      (bypass . ,bypass)
+      (remaining . ,(nreverse remaining)))))
+
+(defun fpga-manager--build-playwright-command (parsed-args &optional default-edge)
+  "Build Playwright shell command from PARSED-ARGS.
+When EDGE_URLS is not set in PARSED-ARGS and DEFAULT-EDGE is non-nil,
+uses DEFAULT-EDGE as EDGE_URLS."
+  (let* ((env-alist (copy-alist (alist-get 'env parsed-args)))
+         (selector (alist-get 'selector parsed-args))
+         (project (alist-get 'project parsed-args))
+         (repeat (alist-get 'repeat parsed-args))
+         (bypass (alist-get 'bypass parsed-args))
+         (remaining (alist-get 'remaining parsed-args)))
+    (when (and default-edge
+               (not (assoc "EDGE_URLS" env-alist)))
+      (setq env-alist (cons (cons "EDGE_URLS" default-edge) env-alist)))
+    (let* ((env-parts
+            (when env-alist
+              (cons "env"
+                    (mapcar (lambda (pair)
+                              (format "%s=%s" (car pair) (cdr pair)))
+                            env-alist))))
+           (runner-parts
+            (if bypass
+                (append '("npx" "playwright" "test")
+                        (when (and selector (not (string-empty-p selector)))
+                          (list selector)))
+              (list "./toplevel.ts"
+                    (if (and selector (not (string-empty-p selector)))
+                        selector
+                      "bqe/"))))
+           (flag-parts nil))
+      (when (and project (not (string-empty-p project)))
+        (setq flag-parts (append flag-parts (list (concat "--project=" project)))))
+      (when (and repeat (not (string-empty-p repeat)))
+        (setq flag-parts (append flag-parts (list "--repeat-each" repeat))))
+      (when remaining
+        (setq flag-parts (append flag-parts
+                                 (fpga-manager--flatten-command-args remaining))))
+      (fpga-manager--build-command
+       (append env-parts runner-parts flag-parts)))))
+
 ;;; Test Execution
 
 (defun fpga-manager-run-test (&optional args)
-  "Run test (bitstream or webapp) with ARGS."
+  "Run test (bitstream or playwright) with ARGS."
   (interactive (list (transient-args 'fpga-manager-test-menu)))
   ;; Save arguments so the next menu invocation can reuse them.
   (fpga-manager--remember-test-args fpga-manager-test-type args)
   (if (eq fpga-manager-test-type 'bitstream)
       (fpga-manager-run-bitstream-test args)
-    (fpga-manager-run-webapp-test args)))
+    (fpga-manager-run-playwright-test args)))
 
 (defun fpga-manager-run-bitstream-test (args)
-  "Run bitstream toplevel.py test with ARGS for the CLI at point."
-  (fpga-manager--with-env-at-point
+  "Run bitstream toplevel.py test with ARGS for the selected CLI."
+  (fpga-manager--with-selected-env
    (lambda (env)
-     (let* ((status-buffer (current-buffer))
-            (script-path (fpga-manager-find-toplevel-script))
+     (let* ((script-path (fpga-manager-find-toplevel-script))
             (default-directory (file-name-directory script-path))
             (converted-args (fpga-manager--convert-bitstream-args args))
             (cmd (fpga-manager--build-uv-run-command
@@ -732,49 +756,34 @@ Converts \\='-i\\=' to \\='--local\\=' for bitstream tests."
        ;; Persist args into BSTT state so quick actions reuse them.
        (fpga-manager--bstt-sync-from-bitstream env args)
        (message "Running bitstream test: %s" cmd)
-       (fpga-manager--on-compile-success
-        "*FPGA Test Output*"
-        (lambda () (fpga-manager--refresh-buffer status-buffer)))
        (compile cmd)))))
 
-(defun fpga-manager-run-webapp-test (args)
-  "Run webapp main.py test with ARGS."
-  (fpga-manager--with-env-at-point
-   (lambda (env)
-     (let* ((script-path (fpga-manager-find-webapp-script))
-            (default-directory (file-name-directory script-path))
-            (parsed (fpga-manager--parse-test-args args))
-            (headless (alist-get 'headless parsed))
-            (keep-locked (alist-get 'keep-locked parsed)))
-       (let* ((cmd (fpga-manager--build-webapp-main-command
-                    script-path env parsed))
-              (full-cmd (fpga-manager--build-webapp-session-command
-                         env cmd keep-locked))
-              (compilation-buffer-name-function
-               (lambda (_mode) "*FPGA Test Output*")))
-         ;; Persist args into BSTT state so quick actions reuse them.
-         (fpga-manager--bstt-sync-from-webapp env args parsed)
-         ;; Headless mode drops the desktop variable to avoid GUI dependency.
-         (message "Running webapp test%s%s: %s"
-                  (if headless " (headless)" "")
-                  (if keep-locked " (keeping host locked)" "")
-                  full-cmd)
-         (compile full-cmd))))))
+(defun fpga-manager-run-playwright-test (args)
+  "Run Playwright test with ARGS using `./toplevel.ts' or `npx playwright test'."
+  (let* ((script-path (fpga-manager-find-playwright-script))
+         (default-directory (file-name-directory script-path))
+         (parsed (fpga-manager--parse-playwright-args args))
+         (cmd (fpga-manager--build-playwright-command
+               parsed fpga-manager--selected-env))
+         (compilation-buffer-name-function
+          (lambda (_mode) "*FPGA Test Output*")))
+    (message "Running playwright test: %s" cmd)
+    (compile cmd)))
 
 ;;; Transient Test Menu
 
 ;; The transient menu captures common flags and exposes richer options by
-;; dynamically switching between bitstream and webapp sets.
+;; dynamically switching between bitstream and playwright sets.
 (transient-define-prefix fpga-manager-test-menu ()
   "Transient menu for running FPGA tests."
   :value (lambda ()
            (or fpga-manager-test-last-args
-               (if (eq fpga-manager-test-type 'webapp)
-                   (fpga-manager--bstt-build-webapp-args)
+               (if (eq fpga-manager-test-type 'playwright)
+                   (fpga-manager--bstt-build-playwright-args)
                  (fpga-manager--bstt-build-bitstream-args))))
   [:description
    (lambda ()
-     (let ((env (fpga-manager--get-env-at-point)))
+     (let ((env fpga-manager--selected-env))
        (if env
            (format "FPGA Test Menu - CLI: %s"
                    (propertize env 'face 'success))
@@ -793,9 +802,9 @@ Converts \\='-i\\=' to \\='--local\\=' for bitstream tests."
      :prompt "Repeat: "
      :reader (lambda (prompt _initial-input _history)
                (fpga-manager--state-read-string-into prompt :repeat)))
-    ("-I" "Test ID" "-i "
+    ("-I" "Test ID / Selector" "-i "
      :class transient-option
-     :prompt "Test ID: "
+     :prompt "Selector (e.g. bqe/, bsm/, P000001, BSTT-1234): "
      :always-read t
      :reader (lambda (prompt _initial-input _history)
                (fpga-manager--state-read-string-into prompt :test-case)))]
@@ -816,89 +825,141 @@ Converts \\='-i\\=' to \\='--local\\=' for bitstream tests."
      :prompt "Custom (key:value): "
      :reader (lambda (prompt _initial-input _history)
                (fpga-manager--state-read-string-into prompt :custom)))]
-   ["Webapp Options"
-    :if (lambda () (eq fpga-manager-test-type 'webapp))
-    ("-h" "Headless mode" "--headless")
-    ("-k" "Keep host locked" "--keep-locked")
-    ("-p" "Protocol" "--protocol="
+   ["Playwright Runner"
+    :if (lambda () (eq fpga-manager-test-type 'playwright))
+    ("-p" "Project (browser)" "--project="
      :class transient-option
-     :prompt "Protocol (http/https): "
-     :choices ("http" "https")
+     :prompt "Project: "
+     :choices ("chromium" "firefox" "webkit" "edge" "chrome")
      :reader (lambda (prompt _initial-input _history)
-               (fpga-manager--state-read-choice-into prompt
-                                                     '("http" "https")
-                                                     :protocol)))
-    ("-b" "Browser" "--browser="
+               (fpga-manager--state-read-choice-into
+                prompt
+                '("chromium" "firefox" "webkit" "edge" "chrome")
+                :pw-project)))
+    ("-B" "Bypass runner (npx playwright test)" "--bypass-runner")
+    ("-e" "EDGE_URLS" "EDGE_URLS="
      :class transient-option
-     :prompt "Browser: "
-     :choices ("chrome" "firefox" "safari" "edge")
+     :prompt "EDGE_URLS (blank = selected CLI): "
      :reader (lambda (prompt _initial-input _history)
-               (fpga-manager--state-read-choice-into prompt
-                                                     '("chrome" "firefox" "safari" "edge")
-                                                     :webapp-browser)))]]
+               (fpga-manager--state-read-string-into prompt :pw-edge-urls)))
+    ("-m" "MANAGER_URLS" "MANAGER_URLS="
+     :class transient-option
+     :prompt "MANAGER_URLS: "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-manager-urls)))
+    ("-s" "SEED" "SEED="
+     :class transient-option
+     :prompt "SEED: "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-seed)))
+    ("-n" "INPUT_TYPE" "INPUT_TYPE="
+     :class transient-option
+     :prompt "INPUT_TYPE (e.g. local_loop): "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-input-type)))
+    ("-A" "ARCHIVE" "ARCHIVE="
+     :class transient-option
+     :prompt "ARCHIVE (Jenkins results folder): "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-archive)))
+    ("-R" "RELEASE_PACKAGE" "RELEASE_PACKAGE="
+     :class transient-option
+     :prompt "RELEASE_PACKAGE (X.Y.Z, no v prefix): "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-release-package)))]]
+  [["Playwright Flags & Advanced Env"
+    :if (lambda () (eq fpga-manager-test-type 'playwright))
+    ("-0" "Disable bottle (BOTTLE=0)" "BOTTLE=0")
+    ("-D" "Demo mode (DEMO_MODE=1)" "DEMO_MODE=1")
+    ("-V" "Edge via manager (EDGE_VIA_MANAGER=1)" "EDGE_VIA_MANAGER=1")
+    ("-P" "DEMO_POOL_CONFIG" "DEMO_POOL_CONFIG="
+     :class transient-option
+     :prompt "DEMO_POOL_CONFIG: "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-demo-pool-config)))
+    ("-L" "EDGE_LICENSE" "EDGE_LICENSE="
+     :class transient-option
+     :prompt "EDGE_LICENSE (comma-separated PEMs): "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-edge-license)))
+    ("-M" "MANAGER_LICENSE" "MANAGER_LICENSE="
+     :class transient-option
+     :prompt "MANAGER_LICENSE (comma-separated PEMs): "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-manager-license)))
+    ("-E" "APP_EMAIL" "APP_EMAIL="
+     :class transient-option
+     :prompt "APP_EMAIL: "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-app-email)))
+    ("-W" "APP_PASSWORD" "APP_PASSWORD="
+     :class transient-option
+     :prompt "APP_PASSWORD: "
+     :reader (lambda (prompt _initial-input _history)
+               (fpga-manager--state-read-string-into prompt :pw-app-password)))]]
   [["Actions"
     ("RET" "Run test" fpga-manager-run-test)
     ("q" "Quit" transient-quit-one)]])
 
-;;; Major Mode
+;;; Entry Point
 
-;; Auto-detect the user once per buffer, unless explicitly set.
+;; Auto-detect the user once, unless explicitly set.
 (defun fpga-manager--detect-current-user ()
   "Detect current user from $USER environment variable."
   (unless fpga-manager-current-user
     (setq fpga-manager-current-user
           (or (getenv "USER") (user-login-name)))))
 
-(defvar fpga-manager-mode-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map special-mode-map)
-    (define-key map (kbd "l") #'fpga-manager-lock)
-    (define-key map (kbd "u") #'fpga-manager-unlock)
-    (define-key map (kbd "f") #'fpga-manager-force-unlock)
-    (define-key map (kbd "g") #'fpga-manager-refresh)
-    (define-key map (kbd "q") #'quit-window)
-    (define-key map (kbd "RET") #'fpga-manager-lock)
-    (define-key map (kbd "?") #'fpga-manager-menu)
-    (define-key map (kbd "t") #'fpga-manager-test-menu)
-    (define-key map (kbd "U") #'fpga-manager-set-user)
-    map)
-  "Keymap for `fpga-manager-mode'.")
+(defvar embark-keymap-alist)
+(defvar embark-general-map)
 
-(define-derived-mode fpga-manager-mode special-mode "FPGA-Manager"
-  "Major mode for managing FPGA locks interactively.
+(defun fpga-manager-embark-lock (env)
+  "Embark action to lock ENV."
+  (interactive "sFPGA: ")
+  (setq fpga-manager--selected-env env)
+  (fpga-manager-lock))
 
-Shows the same section tables as linuxPC_Lock.py (BQE Hosts, Agents, ...),
-plus a MY FPGAs table for hosts locked by you.
+(defun fpga-manager-embark-unlock (env)
+  "Embark action to unlock ENV."
+  (interactive "sFPGA: ")
+  (setq fpga-manager--selected-env env)
+  (fpga-manager-unlock))
 
-\\{fpga-manager-mode-map}"
-  (setq truncate-lines t)
-  (setq-local revert-buffer-function
-              (lambda (&rest _) (fpga-manager-refresh)))
-  (add-hook 'post-command-hook
-            #'fpga-manager--highlight-current-row
-            nil
-            t))
+(defun fpga-manager-embark-force-unlock (env)
+  "Embark action to force unlock ENV."
+  (interactive "sFPGA: ")
+  (setq fpga-manager--selected-env env)
+  (fpga-manager-force-unlock))
 
-;;; Entry Point
+(defun fpga-manager-embark-test (env)
+  "Embark action to open `fpga-manager-test-menu' for ENV."
+  (interactive "sFPGA: ")
+  (setq fpga-manager--selected-env env)
+  (fpga-manager-test-menu))
 
-(defconst fpga-manager--status-buffer-name "*FPGA Manager*"
-  "Shared status buffer. Lock state is global, so one buffer is enough.")
+(defvar-keymap fpga-manager-embark-map
+  :doc "Embark actions for `fpga-env' candidates in `consult-fpga-manager'."
+  "g" #'consult-fpga-manager
+  "f" #'fpga-manager-embark-force-unlock
+  "l" #'fpga-manager-embark-lock
+  "u" #'fpga-manager-embark-unlock
+  "t" #'fpga-manager-embark-test)
+
+(with-eval-after-load 'embark
+  (set-keymap-parent fpga-manager-embark-map embark-general-map)
+  (add-to-list 'embark-keymap-alist '(fpga-env . fpga-manager-embark-map)))
 
 ;;;###autoload
-(defun fpga-manager-status ()
-  "Display FPGA Manager status in a shared interactive buffer."
+(defun consult-fpga-manager ()
+  "Select an FPGA from Consult grouped by section and toggle its lock state.
+If locked, unlock it (`-l 0', never force unlock); if free, lock it (`-l 1')."
   (interactive)
-  (let* ((project-root (fpga-manager--project-root))
-         (buffer (get-buffer-create fpga-manager--status-buffer-name)))
-    (with-current-buffer buffer
-      ;; Scripts still live under the caller's project `fpga/' tree.
-      (setq default-directory project-root)
-      (unless (derived-mode-p 'fpga-manager-mode)
-        (fpga-manager-mode)
-        (fpga-manager--detect-current-user)))
-    (switch-to-buffer buffer)
-    (fpga-manager-refresh)
-    (message "Press '?' for help")))
+  (when-let* ((env (fpga-manager--read-env)))
+    (setq fpga-manager--selected-env env)
+    (let ((entry (assoc env fpga-manager--entries)))
+      (if (fpga-manager--entry-locked-p entry)
+          (fpga-manager-unlock)
+        (fpga-manager-lock)))))
 
 ;;; BSTT Helper Commands
 
@@ -930,12 +991,6 @@ plus a MY FPGAs table for hosts locked by you.
   (setq fpga-manager-test-type type
         fpga-manager-test-last-args (fpga-manager--ensure-list args)))
 
-(defun fpga-manager--sync-state-from-alist (mapping parsed-args)
-  "Apply MAPPING from PARSED-ARGS keys to state plist keys."
-  (dolist (entry mapping)
-    (when-let* ((value (alist-get (car entry) parsed-args)))
-      (fpga-manager--state-set (cdr entry) value))))
-
 (defun fpga-manager-state-get (key)
   "Get shared fpga-manager state value for KEY."
   (fpga-manager--state-get key))
@@ -943,30 +998,29 @@ plus a MY FPGAs table for hosts locked by you.
 (defun fpga-manager--bstt-build-bitstream-args ()
   "Build fpga-manager transient args from BSTT bitstream state."
   (let ((args '("-d")))
-    (setq args (fpga-manager--push-arg-if-value
-                args "-i " (fpga-manager--state-get-string :test-case)))
-    (setq args (fpga-manager--push-arg-if-value
-                args "-l " (fpga-manager--state-get-string :log-level)))
-    (setq args (fpga-manager--push-arg-if-value
-                args "-r " (fpga-manager--state-get-string :repeat)))
-    (setq args (fpga-manager--push-arg-if-value
-                args "-c " (fpga-manager--state-get-string :custom)))
+    (dolist (spec '(("-i " . :test-case)
+                    ("-l " . :log-level)
+                    ("-r " . :repeat)
+                    ("-c " . :custom)))
+      (setq args (fpga-manager--push-arg-if-value
+                  args (car spec) (fpga-manager--state-get-string (cdr spec)))))
     (nreverse args)))
 
-(defun fpga-manager--bstt-build-webapp-args ()
-  "Build fpga-manager transient args from BSTT webapp state."
-  (let ((args nil))
-    (push (concat "--protocol="
-                  (or (fpga-manager--state-get-string :protocol) "http"))
-          args)
-    (setq args (fpga-manager--push-arg-if-value
-                args "-i " (fpga-manager--state-get-string :test-case)))
-    (setq args (fpga-manager--push-arg-if-value
-                args "-r " (fpga-manager--state-get-string :repeat)))
-    (setq args (fpga-manager--push-arg-if-value
-                args "--browser=" (fpga-manager--state-get-string :webapp-browser)))
-    (when (fpga-manager--state-get :keep-locked)
-      (push "--keep-locked" args))
+(defun fpga-manager--bstt-build-playwright-args ()
+  "Build fpga-manager transient args from shared Playwright state."
+  (let ((args (list (concat "--project="
+                            (or (fpga-manager--state-get-string :pw-project)
+                                "chromium")))))
+    (dolist (spec '(("-i " . :test-case)
+                    ("-r " . :repeat)
+                    ("EDGE_URLS=" . :pw-edge-urls)
+                    ("MANAGER_URLS=" . :pw-manager-urls)
+                    ("SEED=" . :pw-seed)
+                    ("INPUT_TYPE=" . :pw-input-type)
+                    ("ARCHIVE=" . :pw-archive)
+                    ("RELEASE_PACKAGE=" . :pw-release-package)))
+      (setq args (fpga-manager--push-arg-if-value
+                  args (car spec) (fpga-manager--state-get-string (cdr spec)))))
     (nreverse args)))
 
 (defun fpga-manager--bstt-webapp-parsed-args ()
@@ -984,8 +1038,8 @@ plus a MY FPGAs table for hosts locked by you.
   "Sync fpga-manager test menu defaults from BSTT state."
   (setq fpga-manager-test-type type
         fpga-manager-test-last-args
-        (if (eq type 'webapp)
-            (fpga-manager--bstt-build-webapp-args)
+        (if (eq type 'playwright)
+            (fpga-manager--bstt-build-playwright-args)
           (fpga-manager--bstt-build-bitstream-args))))
 
 (defun fpga-manager--bstt-sync-from-bitstream (env args)
@@ -1002,18 +1056,6 @@ plus a MY FPGAs table for hosts locked by you.
      ((string-prefix-p "-c " arg)
       (fpga-manager--state-set :custom (substring arg 3)))))
   (fpga-manager--remember-test-args 'bitstream args))
-
-(defun fpga-manager--bstt-sync-from-webapp (env args parsed-args)
-  "Update BSTT webapp defaults from fpga-manager ENV, ARGS, and PARSED-ARGS."
-  (fpga-manager--state-set :port env)
-  (fpga-manager--sync-state-from-alist
-   '((protocol . :protocol)
-     (test-ids . :test-case)
-     (browser . :webapp-browser)
-     (repeat . :repeat))
-   parsed-args)
-  (fpga-manager--state-set :keep-locked (and (alist-get 'keep-locked parsed-args) t))
-  (fpga-manager--remember-test-args 'webapp args))
 
 (defun fpga-manager--state-read-string-into (prompt key)
   "Prompt with PROMPT and store the entered value into KEY."
@@ -1064,28 +1106,24 @@ plus a MY FPGAs table for hosts locked by you.
 (defun bstt/webapp-compile-set-cli-code ()
   (interactive)
   (fpga-manager--state-read-string-into
-   "CLI Code: " :port)
-  (fpga-manager--bstt-sync-test-menu 'webapp))
+   "CLI Code: " :port))
 
 (defun bstt/webapp-compile-set-batch-code ()
   (interactive)
   (fpga-manager--state-read-string-into
-   "Batch Code: " :test-case)
-  (fpga-manager--bstt-sync-test-menu 'webapp))
+   "Batch Code: " :test-case))
 
 (defun bstt/webapp-compile-set-browser ()
   (interactive)
   (fpga-manager--state-read-choice-into
    "Browser: "
    '("chrome" "firefox" "safari" "edge")
-   :webapp-browser)
-  (fpga-manager--bstt-sync-test-menu 'webapp))
+   :webapp-browser))
 
 (defun bstt/webapp-compile-set-repeat ()
   (interactive)
   (fpga-manager--state-read-string-into
-   "Repeat count: " :repeat)
-  (fpga-manager--bstt-sync-test-menu 'webapp))
+   "Repeat count: " :repeat))
 
 (defun bstt/webapp-compile-build-cmd ()
   (let* ((env (fpga-manager--state-get :port))
@@ -1103,7 +1141,6 @@ plus a MY FPGAs table for hosts locked by you.
   (let* ((script-path (fpga-manager-find-webapp-script))
          (default-directory (file-name-directory script-path))
          (cmd (bstt/webapp-compile-build-cmd)))
-    (fpga-manager--bstt-sync-test-menu 'webapp)
     (fpga-manager--confirm-and-compile default-directory cmd)))
 
 ;; BSTT Toplevel Command Helper Functions

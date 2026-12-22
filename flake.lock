@@ -5,11 +5,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1797797793,
-        "narHash": "sha256-1XQAxwQQRpig08VwAOkFiVZzd/gSpum5pKlvPccjgnU=",
+        "lastModified": 1797876320,
+        "narHash": "sha256-QO3Y3a50m+jNQbj7rzBlYj00lgXIMVWQDS12s6xl83Q=",
         "owner": "dezzw",
         "repo": "emacs-overlay",
-        "rev": "deb8c67eac4b4abf3f3cdbcc4cc694a45310d0ec",
+        "rev": "8d3b37f2c1650ee62280cd41417a0bcb4b5bc5c6",
         "type": "github"
       },
       "original": {
@@ -21,11 +21,11 @@
     "emacs-plus-patches": {
       "flake": false,
       "locked": {
-        "lastModified": 1797760663,
-        "narHash": "sha256-W0rKb6DJkWfokJV+LAFTk2dL+InrOVUiMTHmpvH0Hcs=",
+        "lastModified": 1797910156,
+        "narHash": "sha256-kx7rI2SSJUIF254XF/azuzrdWZlyYBowraFnR631jAg=",
         "owner": "d12frosted",
         "repo": "homebrew-emacs-plus",
-        "rev": "6a827990fe1689178c79c18de19b4d893baf89c5",
+        "rev": "120095cd54c17fcd67854c27d8029b75e05a4352",
         "type": "github"
       },
       "original": {
